@@ -1218,7 +1218,7 @@ Singleton {
     }
 
     Component {
-        id: requestRetryTimerComponent
+        id: oneShotTimerComponent
 
         Timer {
             repeat: false
@@ -1228,7 +1228,7 @@ Singleton {
     function scheduleRequestRetry(method, endpoint, data, callback, retryCount) {
         const baseDelay = Math.min(10000, 500 * Math.pow(2, retryCount));
         const jitter = Math.floor(Math.random() * 250);
-        const retryTimer = requestRetryTimerComponent.createObject(root, {
+        const retryTimer = oneShotTimerComponent.createObject(root, {
             interval: baseDelay + jitter
         });
 
@@ -1250,12 +1250,23 @@ Singleton {
         var xhr = new XMLHttpRequest();
         var url = hassUrl + endpoint;
         var settled = false;
+        var timedOut = false;
+        var timeoutTimer = null;
+
+        function clearTimeoutTimer() {
+            if (timeoutTimer) {
+                timeoutTimer.stop();
+                timeoutTimer.destroy();
+                timeoutTimer = null;
+            }
+        }
 
         function fail(status, statusText) {
             if (settled) {
                 return;
             }
             settled = true;
+            clearTimeoutTimer();
 
             const retryable = method === "GET" && (status === 0 || status === 408 || status >= 500);
             if (retryCount < maxRetries && retryable) {
@@ -1272,11 +1283,17 @@ Singleton {
         
         xhr.onreadystatechange = function() {
             if (xhr.readyState === XMLHttpRequest.DONE) {
+                if (timedOut) {
+                    // abort() drives the request to DONE with status 0. That is
+                    // the timeout we already reported, not a second failure.
+                    return;
+                }
                 if (xhr.status >= 200 && xhr.status < 300) {
                     if (settled) {
                         return;
                     }
                     settled = true;
+                    clearTimeoutTimer();
                     if (callback) callback(xhr.responseText, 0);
                 } else {
                     fail(xhr.status, xhr.statusText);
@@ -1287,13 +1304,38 @@ Singleton {
         xhr.open(method, url);
         xhr.setRequestHeader("Authorization", "Bearer " + hassToken);
         xhr.setRequestHeader("Content-Type", "application/json");
-        xhr.timeout = Components.HassConstants.httpRequestTimeout;
-        
-        xhr.ontimeout = function() {
-            fail(408, "Request timed out");
+
+        // QML's XMLHttpRequest is not the browser one: it implements no
+        // `timeout` property and never fires `ontimeout`, so `xhr.timeout` and
+        // the `ontimeout` handler this used to set were both inert. Against a
+        // host that neither answers nor refuses - a machine powered off while
+        // its route stays up - the request then stays pending forever, and
+        // because statesRequestInFlight never clears, polling stops for good.
+        // A one-shot timer that aborts is the only way to bound the request.
+        timeoutTimer = oneShotTimerComponent.createObject(root, {
+            interval: Components.HassConstants.httpRequestTimeout
+        });
+        if (timeoutTimer) {
+            timeoutTimer.triggered.connect(() => {
+                if (settled) {
+                    return;
+                }
+                timedOut = true;
+                try {
+                    xhr.abort();
+                } catch (e) {
+                    // abort() on an already-finished request throws; harmless.
+                }
+                fail(408, "Request timed out");
+            });
+            timeoutTimer.start();
         }
 
         xhr.onerror = function() {
+            if (timedOut) {
+                // Raised by our own abort() below; already reported as a timeout.
+                return;
+            }
             fail(0, "Network error");
         }
 
